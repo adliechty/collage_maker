@@ -5,8 +5,28 @@ Collage maker
 
 Picture collage maker in Python
 
-Usage:
+Setup:
 ------
+```
+pip install -r requirements.txt
+```
+
+Desktop app:
+------------
+```
+python collage_gui.py
+```
+Add photos or a folder and the collage appears right away. You can:
+- drag a photo onto another to swap them, or shuffle them all
+- click a photo to rotate or remove it
+- change the photo size, spacing, background color and image width
+- split the photos into several collages
+- save as JPEG or PNG (several collages are saved as `name_1.jpg`, `name_2.jpg`, ...)
+
+Shortcuts: `Ctrl+O` add photos, `Ctrl+S` save, `Delete` remove the selected photo.
+
+Command line:
+-------------
 The usage of `collage_maker.py` is very simple:
 ```
   -h, --help            show this help message and exit

@@ -7,8 +7,92 @@ Author: Delimitry
 import argparse
 import os
 import random
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
+
+BACKGROUND = (35, 35, 35)
+
+
+def load_image(path):
+    """
+    Open an image with its EXIF rotation applied, as RGB (or RGBA if it has transparency).
+    """
+    with Image.open(path) as img:
+        img = ImageOps.exif_transpose(img)
+        return img.convert('RGBA' if img.has_transparency_data else 'RGB')
+
+
+def split_evenly(items, count):
+    """
+    Split `items` into at most `count` non-empty consecutive lists of near equal length.
+    """
+    count = max(1, min(count, len(items)))
+    size, extra = divmod(len(items), count)
+    parts = []
+    start = 0
+    for i in range(count):
+        end = start + size + (1 if i < extra else 0)
+        parts.append(items[start:end])
+        start = end
+    return parts
+
+
+def layout_collage(sizes, width, init_height, margin=2, border=0):
+    """
+    Arrange images with the given (width, height) `sizes` in rows that fill `width`.
+    Return the collage height and a list of (left, top, right, bottom) boxes, one per image.
+    """
+    inner_width = width - 2 * border
+    # run until a suitable arrangement of images is found
+    while True:
+        lines = []
+        line = []
+        x = 0
+        for w, h in sizes:
+            # when `x` goes beyond the width, start the next line
+            if x > inner_width:
+                lines.append(line)
+                line = []
+                x = 0
+            # width of the image when shrunk to fit `init_height`
+            x += max(1, int(w * min(1, inner_width / w, init_height / h))) + margin
+            line.append((w, h))
+        lines.append(line)
+
+        # compact the lines, by reducing the `init_height`, if any has only one image
+        if len(lines) > 1 and init_height > 10 and any(len(l) <= 1 for l in lines):
+            init_height -= 10
+        else:
+            break
+
+    boxes = []
+    y = border
+    for line in lines:
+        # scale the line so that images and margins fill the width exactly
+        available = inner_width - margin * (len(line) - 1)
+        if available < len(line):
+            raise ValueError('Collage width is too small for that many images')
+        height = available / sum(w / h for w, h in line)
+        bottom = y + max(1, round(height))
+        x = border
+        for w, h in line:
+            right = x + height * w / h
+            left = round(x)
+            boxes.append((left, y, max(left + 1, round(right)), bottom))
+            x = right + margin
+        y = bottom + margin
+    return y - margin + border, boxes
+
+
+def render_collage(images, boxes, size, background=BACKGROUND):
+    """
+    Draw `images` (any iterable of PIL images) into `boxes` on a new image of the given `size`.
+    """
+    collage_image = Image.new('RGB', size, background)
+    for img, (left, top, right, bottom) in zip(images, boxes):
+        img = img.resize((right - left, bottom - top), Image.LANCZOS)
+        # transparent areas show the background
+        collage_image.paste(img, (left, top), img if img.mode == 'RGBA' else None)
+    return collage_image
 
 
 def make_collage(images, filename, width, init_height):
@@ -19,67 +103,12 @@ def make_collage(images, filename, width, init_height):
         print('No images for collage found!')
         return False
 
-    margin_size = 2
-    # run until a suitable arrangement of images is found
-    while True:
-        # copy images to images_list
-        images_list = images[:]
-        coefs_lines = []
-        images_line = []
-        x = 0
-        while images_list:
-            # get first image and resize to `init_height`
-            img_path = images_list.pop(0)
-            img = Image.open(img_path)
-            img.thumbnail((width, init_height))
-            # when `x` will go beyond the `width`, start the next line
-            if x > width:
-                coefs_lines.append((float(x) / width, images_line))
-                images_line = []
-                x = 0
-            x += img.size[0] + margin_size
-            images_line.append(img_path)
-        # finally add the last line with images
-        coefs_lines.append((float(x) / width, images_line))
-
-        # compact the lines, by reducing the `init_height`, if any with one or less images
-        if len(coefs_lines) <= 1:
-            break
-        if any(map(lambda c: len(c[1]) <= 1, coefs_lines)):
-            # reduce `init_height`
-            init_height -= 10
-        else:
-            break
-
-    # get output height
-    out_height = 0
-    for coef, imgs_line in coefs_lines:
-        if imgs_line:
-            out_height += int(init_height / coef) + margin_size
-    if not out_height:
-        print('Height of collage could not be 0!')
-        return False
-
-    collage_image = Image.new('RGB', (width, int(out_height)), (35, 35, 35))
-    # put images to the collage
-    y = 0
-    for coef, imgs_line in coefs_lines:
-        if imgs_line:
-            x = 0
-            for img_path in imgs_line:
-                img = Image.open(img_path)
-                # if need to enlarge an image - use `resize`, otherwise use `thumbnail`, it's faster
-                k = (init_height / coef) / img.size[1]
-                if k > 1:
-                    img = img.resize((int(img.size[0] * k), int(img.size[1] * k)), Image.LANCZOS)
-                else:
-                    img.thumbnail((int(width / coef), int(init_height / coef)), Image.LANCZOS)
-                if collage_image:
-                    collage_image.paste(img, (int(x), int(y)))
-                x += img.size[0] + margin_size
-            y += int(init_height / coef) + margin_size
-    collage_image.save(filename)
+    sizes = [load_image(path).size for path in images]
+    height, boxes = layout_collage(sizes, width, init_height)
+    # load the images one at a time to keep memory use low
+    render_collage(map(load_image, images), boxes, (width, height)).save(filename)
     return True
+
 
 def main():
     # prepare argument parser
@@ -107,19 +136,13 @@ def main():
     if args.shuffle:
         random.shuffle(images)
 
-    if args.num_callages == 1:
-        image_lists = [images]
-    else:
-        image_lists = []
-        for l in np.array_split(images, args.num_callages):
-            image_lists.append(list(l))
-
+    image_lists = split_evenly(images, args.num_callages)
     for i in range(len(image_lists)):
         print(f'Making collage {i + 1} / {len(image_lists)}...')
         res = make_collage(image_lists[i], str(i + 1) + "_" + args.output, args.width, args.init_height)
-    if not res:
-        print('Failed to create collage!')
-        exit(1)
+        if not res:
+            print('Failed to create collage!')
+            exit(1)
     print('Collage is ready!')
 
 
