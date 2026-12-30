@@ -22,8 +22,9 @@ Add photos or a folder and the collage appears right away. You can:
 - change the photo size, spacing, background color and image width
 - split the photos into several collages
 - save as JPEG or PNG (several collages are saved as `name_1.jpg`, `name_2.jpg`, ...)
+- print, one collage per page, as large as the printer's minimum margins allow (Windows only)
 
-Shortcuts: `Ctrl+O` add photos, `Ctrl+S` save, `Delete` remove the selected photo.
+Shortcuts: `Ctrl+O` add photos, `Ctrl+S` save, `Ctrl+P` print, `Delete` remove the selected photo.
 
 Command line:
 -------------

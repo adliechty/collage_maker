@@ -17,6 +17,8 @@ from collage_maker import layout_collage, load_image, render_collage, split_even
 
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')
 THUMBNAIL_SIZE = (800, 800)
+PRINT_LONG_SIDE = 5000  # pixels, over 400 dpi on Letter or A4 paper
+CAN_PRINT = sys.platform == 'win32'
 ACCENT = '#4a9eff'
 CANVAS_COLOR = '#e4e4e7'
 HINT = 'Click a photo to select it. Drag it onto another to swap them.'
@@ -44,6 +46,15 @@ def load_full(path, turns):
     return image.rotate(-90 * turns, expand=True) if turns else image
 
 
+def scale_layout(boxes, width, height, scale):
+    """The (width, height) and boxes of a layout at another scale."""
+    scaled = []
+    for box in boxes:
+        left, top, right, bottom = (round(value * scale) for value in box)
+        scaled.append((left, top, max(left + 1, right), max(top + 1, bottom)))
+    return (max(1, round(width * scale)), max(1, round(height * scale))), scaled
+
+
 def output_paths(path, count):
     """`path` itself for one collage, or numbered variants of it for several."""
     if count == 1:
@@ -65,7 +76,7 @@ class CollageApp:
         self.redraw_job = None
         self.loading = 0        # number of files still being loaded
         self.failed = []
-        self.saving = False
+        self.busy = ''          # what is going on, while saving or printing
         self.results = queue.Queue()  # callables passed from worker threads to the UI thread
 
         self.width = tk.StringVar(value='2400')
@@ -81,6 +92,7 @@ class CollageApp:
             variable.trace_add('write', lambda *_: self.refresh())
         root.bind('<Control-o>', lambda _: self.add_files())
         root.bind('<Control-s>', lambda _: self.save())
+        root.bind('<Control-p>', lambda _: self.print())
         self.refresh()
         self.poll_results()
 
@@ -123,6 +135,9 @@ class CollageApp:
 
         self.save_button = ttk.Button(side, text='Save collage…', command=self.save)
         self.save_button.pack(side='bottom', fill='x', ipady=6)
+        self.print_button = ttk.Button(side, text='Print…', command=self.print)
+        if CAN_PRINT:
+            self.print_button.pack(side='bottom', fill='x', ipady=6, pady=(0, 4))
 
         main = ttk.Frame(self.root)
         main.pack(side='left', fill='both', expand=True)
@@ -327,8 +342,8 @@ class CollageApp:
                 self.draw_preview(photos, boxes, width, height, view_width, view_height)
                 message = f'{len(self.photos)} photos  ·  {width} × {height} px  ·  {HINT}'
 
-        if self.saving:
-            message = 'Saving…'
+        if self.busy:
+            message = self.busy
         elif self.loading:
             message = f'Loading {self.loading} photos…'
         self.status.set(message)
@@ -341,11 +356,7 @@ class CollageApp:
 
     def draw_preview(self, photos, boxes, width, height, view_width, view_height):
         scale = min((view_width - 40) / width, (view_height - 40) / height, 1)
-        size = max(1, round(width * scale)), max(1, round(height * scale))
-        small_boxes = []
-        for box in boxes:
-            left, top, right, bottom = (round(value * scale) for value in box)
-            small_boxes.append((left, top, max(left + 1, right), max(top + 1, bottom)))
+        size, small_boxes = scale_layout(boxes, width, height, scale)
         image = render_collage((photo.thumbnail for photo in photos), small_boxes, size, self.background)
         self.preview = ImageTk.PhotoImage(image)
         dx, dy = (view_width - size[0]) // 2, (view_height - size[1]) // 2
@@ -369,23 +380,67 @@ class CollageApp:
         enable(self.clear_button, self.photos)
         enable(self.rotate_button, self.selected)
         enable(self.remove_button, self.selected)
-        enable(self.save_button, self.can_save())
+        enable(self.save_button, self.can_export())
+        enable(self.print_button, self.can_export())
 
-    # ---- saving ----
+    # ---- saving and printing ----
 
-    def can_save(self):
-        return bool(self.photos and self.get_width() and not self.loading and not self.saving)
+    def can_export(self):
+        return bool(self.photos and self.get_width() and not self.loading and not self.busy)
 
-    def save(self):
-        if not self.can_save():
-            return
+    def get_jobs(self):
+        """
+        Everything a worker thread needs to draw each collage, so editing can go on meanwhile:
+        a list of (sources, height, boxes), or None if there is no valid layout.
+        """
         width = self.get_width()
-        # copy everything the worker needs, so editing can go on while it saves
         try:
-            jobs = [([(photo.path, photo.turns) for photo in photos], *self.get_layout(photos, width))
+            return [([(photo.path, photo.turns) for photo in photos], *self.get_layout(photos, width))
                     for photos in self.get_pages()]
         except ValueError as error:
             messagebox.showerror('Collage Maker', str(error))
+            return None
+
+    def print(self):
+        if not CAN_PRINT or not self.can_export():
+            return
+        jobs = self.get_jobs()
+        if not jobs:
+            return
+        width, background = self.get_width(), self.background
+        owner = int(self.root.wm_frame(), 16)
+        self.busy = 'Printing…'
+        self.refresh()
+
+        def render_pages():
+            for sources, height, boxes in jobs:
+                # draw at print resolution, whatever the width chosen for saving
+                scale = PRINT_LONG_SIDE / max(width, height)
+                size, page_boxes = scale_layout(boxes, width, height, scale)
+                yield render_collage((load_full(*source) for source in sources), page_boxes, size, background)
+
+        def work():
+            error = None
+            try:
+                from printing import print_with_dialog  # Windows only
+                print_with_dialog(owner, render_pages(), 'Collage')
+            except Exception as exc:  # report any failure instead of dying silently
+                error = exc
+            self.results.put(lambda: self.on_printed(error))
+
+        threading.Thread(target=work).start()
+
+    def on_printed(self, error):
+        self.busy = ''
+        self.refresh()
+        if error:
+            messagebox.showerror('Collage Maker', f'Could not print the collage:\n{error}')
+
+    def save(self):
+        if not self.can_export():
+            return
+        jobs = self.get_jobs()
+        if not jobs:
             return
         path = filedialog.asksaveasfilename(
             title='Save collage', initialfile='collage.jpg', defaultextension='.jpg',
@@ -399,8 +454,8 @@ class CollageApp:
                 'Collage Maker', 'Replace these existing files?\n\n' + '\n'.join(existing[:10])
                 + ('\n…' if len(existing) > 10 else '')):
             return
-        background = self.background
-        self.saving = True
+        width, background = self.get_width(), self.background
+        self.busy = 'Saving…'
         self.refresh()
 
         def work():
@@ -419,7 +474,7 @@ class CollageApp:
         threading.Thread(target=work).start()
 
     def on_saved(self, paths, error):
-        self.saving = False
+        self.busy = ''
         self.refresh()
         if error:
             messagebox.showerror('Collage Maker', f'Could not save the collage:\n{error}')
